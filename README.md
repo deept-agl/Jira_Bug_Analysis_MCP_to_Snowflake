@@ -1,241 +1,112 @@
-## Jira Bug Analysis using Snowflake MCP and Cortex Agent
+# Snowflake MCP + Jira: a Cortex Agent that finds the root cause of data bugs
 
-An end-to-end Snowflake MCP project that connects Jira with a Cortex Agent for AI-powered bug analysis and root-cause investigation.
+**Connect Jira to Snowflake through MCP (Model Context Protocol) and let a Cortex Agent investigate a bug end to end: read the Jira ticket, query the Bronze, Silver and Gold layers, find where revenue got duplicated, and recommend the fix.** Snowflake managed MCP server + Atlassian's remote MCP server + Cortex Analyst.
 
-The solution analyzes finance sales data across Bronze, Silver, and Gold layers, uses a Snowflake Semantic View for business-friendly analytics, and connects Jira work items through MCP. The Cortex Agent investigates duplicate revenue issues, identifies the affected data layer, correlates findings with Jira bugs, and recommends accurate fixes.
+![Project overview](docs/project_main_image.png)
 
-![CProject Intro](docs/project_main_image.png)
+▶️ **Video walkthrough:** [MCP + Jira + Snowflake Cortex RCA Agent](https://youtu.be/Jmps53113Ug)
 
-### Use Case
+---
 
-Finance and data engineering teams may encounter issues such as duplicated transactions, overstated revenue, or inconsistent totals between data layers.
+## What this project does
 
-The Cortex Agent helps answer questions such as:
+The scenario: finance says revenue is overstated. Jira bug *"Revenue is duplicated for split-payment orders"* is open. The classic cause: joining item-level sales to payment-level rows, so an order paid in two parts counts twice.
 
-1. Why is total revenue higher than expected?
-2. Which sales transactions are duplicated?
-3. In which data layer was the duplicate introduced?
-4. What is the difference between Bronze, Silver, and Gold revenue totals?
-5. Are there Jira bugs related to the revenue issue?
-6. What is the likely root cause?
-7. What changes are required to fix the issue?
+- **Data:** a finance sales model in `FINANCE_DEMO_DB` with Bronze (customers, products, sales, payments), Silver (dimensions and `FACT_SALES`, which aggregates payments per order *before* the join) and Gold (`VW_SALES_KPI`).
+- **Semantic view** `FINANCE_SALES_SEMANTIC_VIEW` gives the agent business meaning.
+- **Snowflake MCP server** `FINANCE_ANALYTICS_MCP_SERVER` exposes two tools: `finance-sales-analyst` (Cortex Analyst) and `execute-finance-sql` (for duplicate checks and layer-to-layer reconciliation).
+- **External MCP server** `ATLASSIAN_JIRA_MCP_SERVER` points at `https://mcp.atlassian.com/v1/mcp` with OAuth (dynamic client registration). No API tokens are stored.
+- **Cortex Agent** uses both MCP servers: it pulls the Jira issue, checks the data, and writes a root-cause and fix summary.
+- **RBAC:** `FINANCE_AGENT_ROLE` gets read-only access to the layers and usage on both MCP servers.
 
-The agent combines Snowflake finance data with Jira work-item context to provide a complete bug investigation and remediation summary.
+`JIRA_work_items/` has a CSV of epics, stories and bugs to import into your own Jira project.
 
-### Sample Jira Work Items
+## Architecture
 
-The project includes sample Jira work items for a financial analytics use case.
+```mermaid
+flowchart TB
+    U["User: Analyze Jira bug FIN-101"] --> AG{{"Cortex Agent"}}
+    AG -->|MCP| JM["External MCP server<br/>Atlassian Jira<br/>(OAuth)"]
+    JM --> J[("Jira project FIN")]
+    AG -->|MCP| SM["Snowflake MCP server<br/>FINANCE_ANALYTICS_MCP_SERVER"]
+    SM --> T1["finance-sales-analyst<br/>Cortex Analyst"] --> SV[["FINANCE_SALES_SEMANTIC_VIEW"]]
+    SM --> T2["execute-finance-sql"]
+    subgraph FINANCE_DEMO_DB
+        B[("BRONZE<br/>sales · payments")] --> S[("SILVER<br/>FACT_SALES")] --> G[["GOLD<br/>VW_SALES_KPI"]]
+    end
+    SV --> S
+    T2 --> B & S & G
+    AG --> R["Root cause + fix + validation steps"]
+```
+
+## Prerequisites
+
+- A Snowflake account with `ACCOUNTADMIN`, Cortex Agents, semantic views and MCP servers (managed and external) available.
+- A Jira Cloud site where you're an admin (a free Atlassian Cloud site works), with access to the Rovo MCP server settings.
+
+## Setup and run order
+
+```bash
+git clone https://github.com/deept-agl/Jira_Bug_Analysis_MCP_to_Snowflake.git
+```
+
+| # | File / step | What happens |
+|---|---|---|
+| 1 | `00_setup/00_create_bronze_layer.sql` | `FINANCE_DEMO_DB` with `BRONZE`, `SILVER`, `GOLD`, warehouse `FINANCE_DEMO_WH`, and the 4 Bronze tables with data, including split-payment orders. |
+| 2 | `00_setup/01_create_silver_layer.sql` | Customer, product and date dimensions and `FACT_SALES`. |
+| 3 | `00_setup/02_create_gold_layer.sql` | `VW_SALES_KPI`. |
+| 4 | Jira | Create a Jira project with key `FIN` and import `JIRA_work_items/JIRA_Financial_Analytics_Project_Work_items_Importfile.csv` (map project key, issue types and fields to your site). |
+| 5 | `01_mcp_and_agent/00_create_semantic_view.sql` | The semantic view. |
+| 6 | `01_mcp_and_agent/01_create_mcp_server.sql` | The Snowflake MCP server with the 2 tools. |
+| 7 | `01_mcp_and_agent/02_create_jira_mcp_connection.sql` | Creates the `EXTERNAL_MCP` API integration and the Atlassian external MCP server. In admin.atlassian.com > Rovo > Rovo MCP server, add the domain `https://identity.snowflake.com/oauth2/callback`. Then run `SELECT SYSTEM$START_USER_OAUTH_FLOW('JIRA_MCP_API_INTEGRATION');`, approve in the browser, and finish with `SYSTEM$FINISH_OAUTH_FLOW(...)` using the URL you're given. |
+| 8 | `01_mcp_and_agent/03_create_cortex_agent.sql` | The Cortex Agent with both MCP servers and investigation instructions. |
+| 9 | `01_mcp_and_agent/04_RBAC.sql` | `FINANCE_AGENT_ROLE` with read-only data access and MCP usage. Grant it to the users who'll chat with the agent. |
+| 10 | Snowsight > AI & ML > Agents | Ask the questions below. |
+
+## Expected output
+
+Try:
 
 ```text
-JIRA_work_items/JIRA_Financial_Analytics_Project_Work_items_Import.csv
-```
-
-Import the file into a Jira project and update project keys, issue types, assignees, and field mappings based on your Jira environment.
-
-### Architecture
-
-```text
-Finance Sales Data
-      │
-      ▼
-Bronze Layer
-      │
-      ▼
-Silver Layer
-      │
-      ▼
-Gold Layer
-      │
-      ▼
-Semantic View
-      │
-      ▼
-Snowflake MCP Server
-      │
-      ├── Jira MCP Connection
-      │        │
-      │        ▼
-      │   Jira Work Items
-      │
-      ▼
-Cortex Agent
-      │
-      ▼
-AI-powered Bug Analysis and Root-Cause Investigation
-```
-
-## Setup
-
-### 1. Create Bronze Layer
-
-Create the raw finance sales tables and load the source data.
-
-```sql
-00_setup/00_create_bronze_layer.sql
-```
-
-### 2. Create Silver Layer
-
-Clean, standardize, and prepare the Bronze data for duplicate detection and downstream processing.
-
-```sql
-00_setup/01_create_silver_layer.sql
-```
-
-### 3. Create Gold Layer
-
-Create analytics-ready finance and revenue models for reporting and reconciliation.
-
-```sql
-00_setup/02_create_gold_layer.sql
-```
-
-### 4. Import Jira Work Items
-
-Import the sample work-item file into Jira.
-
-```text
-JIRA_work_items/JIRA_Financial_Analytics_Project_Work_items_Import.csv
-```
-
-### 5. Create Semantic View
-
-Create a Semantic View that exposes business-friendly sales dimensions and revenue measures to the Cortex Agent.
-
-```sql
-01_mcp_and_agent/00_create_semantic_view.sql
-```
-
-### 6. Create Snowflake MCP Server
-
-Create the MCP server that provides controlled access to the Snowflake analytical objects.
-
-```sql
-01_mcp_and_agent/01_create_mcp_server.sql
-```
-
-### 7. Create Jira MCP Connection
-
-Configure the connection between Snowflake and Jira.
-
-```sql
-01_mcp_and_agent/02_create_jira_mcp_connection.sql
-```
-
-Update the Jira URL, authentication configuration, and required connection values before running the script. Do not commit passwords, API tokens, or other secrets to the repository.
-
-### 8. Create Cortex Agent
-
-Create the Cortex Agent that uses the Semantic View, Snowflake MCP Server, and Jira MCP connection.
-
-```sql
-01_mcp_and_agent/03_create_cortex_agent.sql
-```
-
-### 9. Configure Role-Based Access Control
-
-Grant the required privileges to the roles that create, operate, and use the solution.
-
-```sql
-01_mcp_and_agent/04_RBAC.sql
-```
-
-### 10. Use the Cortex Agent
-
-Open the Cortex Agent in Snowflake and ask questions such as:
-
-```text
-Why is finance revenue overstated?
-
+Analyze Jira bug FIN-101 and identify why revenue is duplicated.
 Compare revenue totals across the Bronze, Silver, and Gold layers.
-
 Identify duplicate sales transactions and explain where they were introduced.
-
-Find Jira work items related to duplicate revenue issues.
-
-Determine the root cause and recommend the required fix.
-
 Summarize the impacted records, related Jira bugs, and validation steps.
 ```
 
-## Agent Behaviour
+The agent reads the Jira issue, runs reconciliation queries, shows which orders double-count (orders with more than one successful payment), names the layer and the join that cause it, and recommends aggregating payments per order before joining, plus checks to prove the fix.
 
-The agent is designed to:
+## Troubleshooting
 
-- Analyze finance sales data through the Snowflake Semantic View.
-- Compare Bronze, Silver, and Gold layer results.
-- Identify duplicate transaction IDs or repeated business keys.
-- Determine the layer or transformation where the issue was introduced.
-- Retrieve relevant Jira bugs and work-item details through MCP.
-- Correlate Jira investigation notes with Snowflake data findings.
-- Explain the likely root cause in clear business language.
-- Recommend SQL, pipeline, or data-quality fixes.
-- Provide validation steps to confirm that the issue is resolved.
-- Avoid inventing Jira issues, data findings, or remediation details that are not available through the configured tools.
-
-Example investigation question:
-
-```text
-Why is the Gold-layer revenue higher than expected?
-```
-
-Expected investigation flow:
-
-```text
-1. Compare revenue totals across Bronze, Silver, and Gold.
-2. Identify duplicate transactions or repeated business keys.
-3. Locate the transformation step where duplication occurred.
-4. Retrieve related Jira bugs and investigation notes.
-5. Explain the root cause.
-6. Recommend a fix and provide validation queries.
-```
-
-## Snowflake Features Used
-
-- Snowflake tables and views
-- Bronze, Silver, and Gold data layers
-- Snowflake Semantic Views
-- Snowflake MCP Server
-- External MCP connection for Jira
-- Snowflake Cortex Agent
-- Role-Based Access Control
-
-## Repository Structure
-
-```text
-Jira_BUG_Analysis_MCP_to_Snowflake/
-│
-├── 00_setup/
-│   ├── 00_create_bronze_layer.sql
-│   ├── 01_create_silver_layer.sql
-│   └── 02_create_gold_layer.sql
-│
-├── 01_mcp_and_agent/
-│   ├── 00_create_semantic_view.sql
-│   ├── 01_create_mcp_server.sql
-│   ├── 02_create_jira_mcp_connection.sql
-│   ├── 03_create_cortex_agent.sql
-│   └── 04_RBAC.sql
-│
-├── JIRA_work_items/
-│   └── JIRA_Financial_Analytics_Project_Work_items_Import.csv
-│
-├── cleanup/
-│   └── cleanup.sql
-│
-└── README.md
-```
+| Problem | Fix |
+|---|---|
+| OAuth flow fails or Atlassian rejects the callback | Add `https://identity.snowflake.com/oauth2/callback` as an allowed domain for the Rovo MCP server, then start the flow again in the same session. |
+| Agent can't find the Jira issue | Issue keys depend on your import. Use the key your Jira shows (for example `FIN-7`) in the question. |
+| `CREATE MCP SERVER` / `EXTERNAL MCP SERVER` not recognised | The feature isn't enabled in your account or region yet. |
+| Agent returns permission errors | Chat as a role with the grants from `04_RBAC.sql`. |
 
 ## Cleanup
 
-Run the cleanup script to remove the Snowflake objects created for this project.
+Run `cleanup/cleanup.sql` (drops the schemas and `FINANCE_DEMO_DB`, which removes the MCP servers and agent inside it). Also run:
 
 ```sql
-cleanup/cleanup.sql
+DROP API INTEGRATION IF EXISTS JIRA_MCP_API_INTEGRATION;
+DROP WAREHOUSE IF EXISTS FINANCE_DEMO_WH;
+DROP ROLE IF EXISTS FINANCE_AGENT_ROLE;
 ```
 
-Review the script before execution and confirm that the selected database, schema, integrations, roles, and other objects are no longer required.
+## What you'll learn
 
-## Disclaimer
+- Snowflake managed MCP servers and tool types (`CORTEX_ANALYST_MESSAGE`, `SYSTEM_EXECUTE_SQL`)
+- Connecting an external MCP server (Atlassian) with OAuth
+- Building a Cortex Agent that reasons across tickets and data
+- The fan-out join bug and how to reconcile layers to find it
+## More from DeeptiBuilds
 
-This project is created for demonstration purposes. The Cortex Agent provides analysis based only on the Snowflake data, Semantic View, MCP tools, and Jira work items available to it. Review all recommendations, SQL changes, access controls, and remediation steps before applying them in a production environment.
+I build real Snowflake, data engineering and Gen AI projects every week and share the code here.
+
+[![YouTube](https://img.shields.io/badge/YouTube-@DeeptiBuilds-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@DeeptiBuilds)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-Deepti%20Agrawal-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/deeptiagrawal29)
+[![Medium](https://img.shields.io/badge/Medium-Articles-000000?style=for-the-badge&logo=medium&logoColor=white)](https://medium.com/@deepti.agl2912)
+
+If this helped, a ⭐ on the repo helps other people find it.
